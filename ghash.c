@@ -10,8 +10,69 @@ typedef void *p;
 
 extern u64 aes_ghash(p subkey, p data, u64 dataLen);
 extern u64 aes_ghash_s2(p subkey, p data, u64 dataLen);
+extern void aes_ghash_rf_vy_s2(p subkey, p data, u64 dataLen);
+#ifdef BRUTE
+extern void asdf_aes_ghashbrutes2(p subkey, p outd);
 
-int main(void) {
+void report_bruteprogress(p subkey, unsigned char *outd) {
+    printf("inc128: ");
+    for (int i = 0; i < 16; ++i)
+        printf("%02hhx%c", outd[i], " \n"[i==15]);
+}
+
+unsigned char *brutes2(unsigned char c) {
+    alignas(32) static unsigned char outd[32] = {
+        // nonce
+        0, 0, 0, 0, 0, 0, 0, 0,
+        //0, 0, 0, 0, 0x5b, 0xc7, 0xf3, 0x8a,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        // 8 zeros
+        0, 0, 0, 0, 0, 0, 0, 0,
+        // 16 B
+        0, 0, 0, 0, 0, 0, 0, 0x80,
+    };
+    alignas(16) unsigned char s[16] = {
+        0x24, 0xf2, 0x1d, 0xde, 0xcf, 0xa0, 0xa6, 0x36,
+        0xb6, 0x11, 0x67, 0xa7, 0x07, 0x4f, 0x5a, 0xfb,
+    };
+    outd[7] = c;
+#if 0
+    alignas(32) unsigned char d[sizeof outd];
+    memcpy(d, outd, sizeof outd);
+    u64 ctr = 0;
+    while (++ctr) {
+        u64 ret;
+        u64 p = 15;
+        ret = aes_ghash_s2(s, d, 2);
+        if (ret != 2) return puts("ret not 2"), NULL;
+        if (d[15] == 0xff
+            && d[14] == 0xff
+            && d[13] == 0xff
+            && d[12] == 0xff)
+            return outd;
+        while (!++outd[p])
+            if (!p--)
+                return puts("exhausted search space"), NULL;
+        if ((ctr & 0xffffff) == 0) {
+            printf("inc128: ");
+            for (int i = 0; i < 16; ++i)
+                printf("%02hhx%c", outd[i], " \n"[i==15]);
+        }
+        memcpy(d, outd, 16);
+    }
+    return outd;
+#else
+    asdf_aes_ghashbrutes2(s, outd);
+#endif
+    return outd;
+    // -1:
+    // 00 00 00 00 00 00 00 00 00 00 00 00 5b c7 f3 8a
+    // -2:
+    // 5e 39 6d 17 00 00 00 03 00 00 00 00 00 00 00 00
+}
+#endif
+
+int main(int argc, char **argv) {
     alignas(16) unsigned char s[16] = {
         0xac, 0xbe, 0xf2, 0x05,
         0x79, 0xb4, 0xb8, 0xeb,
@@ -75,4 +136,22 @@ int main(void) {
         assert(d[i] == expected_trun[i]);
     }
     assert(ret == 6);
+
+    memcpy(d, constd, sizeof constd);
+    aes_ghash_rf_vy_s2(s, d, 7);
+    for (int i = 0; i < 16; ++i)
+        printf("%02hhx%c", d[i], " \n"[i==15]);
+    for (int i = 0; i < 16; ++i) {
+        if (d[i] != expected[i])
+            printf("\n/%x got %x, exp %x\n", i, d[i], expected[i]);
+        assert(d[i] == expected[i]);
+    }
+
+#ifdef BRUTE
+    unsigned char *result = brutes2(argc - 1);
+    if (!result)
+        return EXIT_FAILURE;
+    for (int i = 0; i < 16; ++i)
+        printf("%02hhx%c", result[i], " \n"[i==15]);
+#endif
 }

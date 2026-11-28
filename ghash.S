@@ -3,6 +3,7 @@ section .text
 
 global aes_ghash
 global aes_ghash_s2
+global aes_ghash_rf_vy_s2
 global aes256_keyexpansion_aesni
 global aes256_keyexpansion_aesni_32
 global aes256_cipher_aesni
@@ -17,10 +18,10 @@ global aes256_ctr_vy128
 
 %ifdef WIN64
 %macro WIN_SAVEX 2
-    movdqa [rsp + (%1)], %2
+    vmovdqa [rsp + (%1)], %2
 %endmacro
 %macro WIN_LOADX 2
-    movdqa %2, [rsp + (%1)]
+    vmovdqa %2, [rsp + (%1)]
 %endmacro
 %macro WIN_PROLOGUE 1
     sub rsp, %1
@@ -46,6 +47,221 @@ global aes256_ctr_vy128
 %define P2 rdx
 %define P3 rcx
 %endif
+
+; P0 *subkey R:16B align 16
+; P1 *data W:16B R:<16*len>B align 32
+; P2 r64 len
+; @func void (r64 r64 r64)
+; scratch
+;     xmm0 xmm1 xmm2 xmm3
+;     xmm4 xmm5
+;     rax r10 r11
+; no shadow space/redzone
+; stack alignment: 16 precall
+; benchmark (4096 blocks, ITER=150000 UNRL=10 BYTE=65536):
+; P-core: 6,736.086123328189ns (byte: 0.1027845172626982ns)
+; E-core: 11.856673861239713us (byte: 0.18091848543151418ns)
+aes_ghash_rf_vy_s2:
+    WIN_SAVEX 8, xmm6
+    WIN_SAVEX 0x18, xmm7
+
+    vmovdqa xmm2, [P0]
+    vmovdqa ymm6, [rel beshufb]
+    vmovdqa ymm7, [rel c2x1]
+
+    test P2, P2
+    jz .ret
+    shl P2, 4
+    mov P0, P2
+    xor P3, P3
+    and P0, -32
+    vpshufb xmm2, xmm2, xmm6
+
+    ; vps{rad|[lr]lq} xi 01 /1/.5
+    ; vps{lldq|hufd}  xi  15/1/.5
+    ; vp{and|or|xor}  ** 015/1/.33
+    ; vpalignr        **i   5/1/1
+    ; vpclmulqdq      **i   5/3/1
+    ; vinserti128     yxi   5/3/1
+    ; vperm2i128      yyi   5/3/1
+    ; 0x0 tick       0x10
+    ; P 0123456789abcdef0123456789abcdef
+    ; 0 -
+    vpsrad xmm1, xmm2, 31
+    ; 1 -
+    vpsllq xmm0, xmm2, 1
+    ; 5 -
+    vpslldq xmm3, xmm2, 8
+
+    ; 5  -
+    vpshufd xmm1, xmm1, 0xff
+    ; 0  -
+    vpsrlq xmm3, xmm3, 63
+
+    ; 0   -
+    vpor xmm0, xmm0, xmm3
+    ; 1   -
+    vpand xmm1, xmm1, xmm7
+
+    ; 0    -
+    vpxor xmm0, xmm0, xmm1
+
+    ; port 5's nightmare:
+    ; 5     ---
+    vpclmullqhqdq xmm1, xmm0, xmm7
+    ; 5      -
+    vpalignr xmm3, xmm0, xmm0, 8
+    ; 5       ---
+    vpclmulhqhqdq xmm4, xmm2, xmm0
+    ; 5        ---
+    vpclmulhqlqdq xmm5, xmm2, xmm0
+    ; 0        -
+    vpxor xmm1, xmm3
+    ; 5         ---
+    vpclmullqlqdq xmm3, xmm2, xmm1
+    ; 5          ---
+    ; STALL
+    vpclmullqhqdq xmm2, xmm2, xmm1
+    ; 0            -
+    vpxor xmm3, xmm3, xmm5  ; F
+    ; 0             -
+    vpxor xmm2, xmm2, xmm4  ; R
+    ; port 5 finally got to rest for 2 ticks
+    ; 5             ---
+    vpclmullqhqdq xmm4, xmm3, xmm7
+    ; 5              -
+    vpalignr xmm3, xmm3, xmm3, 8
+    ; 0               -
+    vpxor xmm2, xmm2, xmm3
+    ; 0                -
+    vpxor xmm4, xmm4, xmm2
+
+    ; 0                 -
+    vpsrad xmm3, xmm4, 31
+    ; 1                 -
+    vpsllq xmm2, xmm4, 1
+    ; 5                 -
+    vpslldq xmm5, xmm4, 8
+    ; 5                  -
+    vpshufd xmm3, xmm3, 0xff
+    ; 0                  -
+    vpsrlq xmm5, xmm5, 63
+    ; 0                   -
+    vpor xmm2, xmm2, xmm5
+    ; 1                   -
+    vpand xmm3, xmm3, xmm7
+    ; 0                    -
+    vpxor xmm2, xmm2, xmm3
+
+    ; 5                     ---
+    vpclmullqhqdq xmm3, xmm2, xmm7
+    ; 5                      -
+    vpalignr xmm4, xmm2, xmm2, 8
+    ; 5                       ---
+    vinserti128 ymm0, ymm2, xmm0, 1
+    ; 0                        -
+    vpxor xmm3, xmm3, xmm4
+    ; 5                         ---
+    vinserti128 ymm1, ymm3, xmm1, 1
+    ; 0                         | 0LAT
+    vpxor xmm2, xmm2, xmm2
+
+    align 16
+.loophead:
+    cmp P3, P0
+    jz .single
+
+    vmovdqa ymm3, [P1 + P3]
+    vpshufb ymm3, ymm3, ymm6
+    vpxor ymm2, ymm2, ymm3  ; 1st src is xmm2, really
+
+    ; GRAGH RESET
+    ; P 0123456789abcdef
+    ; 5 ---
+    vpclmulhqlqdq ymm3, ymm2, ymm0
+    ; 5  ---
+    vpclmullqlqdq ymm4, ymm2, ymm1
+
+    ; 5   ---
+    vpclmulhqhqdq ymm5, ymm2, ymm0
+    ; 5    ---
+    vpclmullqhqdq ymm2, ymm2, ymm1
+
+    ; P5 DISPATCH IDLE
+    ; 0     -
+    vpxor ymm3, ymm3, ymm4  ; F
+    ; 5      ---
+    vpclmullqhqdq ymm4, ymm3, ymm7
+    ; 5       -
+    vpalignr ymm3, ymm3, ymm3, 8
+    ; 0       -
+    vpxor ymm2, ymm2, ymm5  ; R
+
+    ; P5 DISPATCH IDLE
+    ; 0        -
+    vpxor ymm2, ymm2, ymm3
+    ; P5 DISPATCH IDLE
+    ; 0         -
+    vpxor ymm2, ymm2, ymm4
+    ; 5          ---
+    vperm2i128 ymm3, ymm2, ymm2, 0x01
+    ; P5 DISPATCH IDLE
+    ; 0             -
+    vpxor xmm2, xmm2, xmm3
+
+    add P3, 0x20
+    jmp .loophead
+
+    align 16
+.single:
+    cmp P3, P2
+    jz .out
+
+    vextracti128 xmm1, ymm1, 1
+    vextracti128 xmm0, ymm0, 1
+
+    vmovdqa xmm3, [P1 + P3]
+    vpshufb xmm3, xmm3, xmm6
+    vpxor xmm2, xmm2, xmm3
+    ; GRAGH RESET
+    ; P 0123456789abcdef
+    ; 5 ---
+    vpclmulhqlqdq xmm3, xmm2, xmm0
+    ; 5  ---
+    vpclmullqlqdq xmm4, xmm2, xmm1
+
+    ; 5   ---
+    vpclmulhqhqdq xmm5, xmm2, xmm0
+    ; 5    ---
+    vpclmullqhqdq xmm2, xmm2, xmm1
+
+    ; P5 DISPATCH IDLE
+    ; 0     -
+    vpxor xmm3, xmm3, xmm4  ; F
+    ; 5      ---
+    vpclmullqhqdq xmm4, xmm3, xmm7
+    ; 5       -
+    vpalignr xmm3, xmm3, xmm3, 8
+    ; 0       -
+    vpxor xmm2, xmm2, xmm5  ; R
+
+    ; P5 DISPATCH IDLE
+    ; 0        -
+    vpxor xmm2, xmm2, xmm3
+    ; P5 DISPATCH IDLE
+    ; 0         -
+    vpxor xmm2, xmm2, xmm4
+    ; 5          ---
+
+    align 16
+.out:
+    vpshufb xmm2, xmm2, xmm6
+    vmovdqa [P1], xmm2
+    vzeroupper
+.ret:
+    WIN_LOADX 8, xmm6
+    WIN_LOADX 0x18, xmm7
+    ret
 
 ; GHASH:
 ;   r(chunks.reduce(chunk=>red((last + r(chunk)) * r(H)), 0))
@@ -93,23 +309,23 @@ global aes256_ctr_vy128
 ; return rax
 ; scratch
 ;     xmm0 xmm1 xmm2 xmm3
-;     xmm4 xmm5 xmm6
+;     xmm4 xmm5
 ;     rax r10 r11
 ; no shadow space/redzone
 ; stack alignment: 16 precall
 aes_ghash_s2:
-    movdqa xmm1, [P0]  ; H
-    movdqa xmm5, [rel rhi]
+    vmovdqa xmm1, [P0]  ; H
+    vmovdqa xmm5, [rel rhi]
     vpsrlq xmm4, xmm5, 4
     xor eax, eax
     vpxor ymm2, ymm2, ymm2
 
     WIN_SAVEX 8, xmm6
-    movdqa xmm6, [rel affine_mat]
+    vmovdqa xmm6, [rel affine_mat]
     vinserti128 ymm6, ymm6, xmm6, 1
     WIN_SAVEX 0x18, xmm7
     mov P3, 0x87
-    movq xmm7, P3
+    vmovq xmm7, P3
 
     cmp P2, 2
     mov P3, P1
@@ -125,7 +341,7 @@ aes_ghash_s2:
 
     vgf2p8affineqb xmm0, xmm1, xmm5, 0
     vgf2p8affineqb xmm3, xmm1, xmm4, 0
-    gf2p8affineqb xmm1, xmm6, 0
+    vgf2p8affineqb xmm1, xmm1, xmm6, 0
 
     ; the lower xmm comes first(xmm0)
     vpunpcklbw xmm2, xmm0, xmm3  ; lsh 0
@@ -144,13 +360,13 @@ aes_ghash_s2:
     ;       - 2_3=^x
     ;        - 1=insert
     vpclmulhqlqdq xmm4, xmm3, xmm7  ; 72 lsh 1
-    pclmullqlqdq xmm3, xmm7  ; lsh 0
+    vpclmullqlqdq xmm3, xmm3, xmm7  ; lsh 0
     vpslldq xmm5, xmm4, 8  ; lsh 0
-    pclmulhqlqdq xmm4, xmm7  ; 16 lsh 0
+    vpclmulhqlqdq xmm4, xmm4, xmm7  ; 16 lsh 0
     ; we want to xor xmm2, xmm3, xmm5, and xmm4
-    pxor xmm2, xmm5
-    pxor xmm2, xmm4
-    pxor xmm2, xmm3
+    vpxor xmm2, xmm2, xmm5
+    vpxor xmm2, xmm2, xmm4
+    vpxor xmm2, xmm2, xmm3
 
     vinserti128 ymm1, ymm2, xmm1, 1
     vpxor ymm2, ymm2, ymm2
@@ -235,9 +451,85 @@ aes_ghash_s2:
     WIN_LOADX 8, xmm6
     WIN_LOADX 0x18, xmm7
 .ret:
-    gf2p8affineqb xmm2, xmm6, 0
-    movdqa [P3], xmm2
+    vgf2p8affineqb xmm2, xmm2, xmm6, 0
+    vmovdqa [P3], xmm2
     ret
+
+
+%ifdef BRUTE
+extern report_progress
+global asdf_aes_ghashbrutes2
+section .data
+align 16
+brute_target:
+    db 12 dup (0)
+    db 0xff, 0xff, 0xff, 0xfe
+section .text
+; P0 *subkey R:16B align 16
+; P1 *outd W:16B R:32B align 32
+; @func void (r64 r64)
+asdf_aes_ghashbrutes2:
+    vmovdqa xmm0, [P1]
+    ;pxor xmm0, xmm0
+    xor r10, r10
+    sub rsp, 40
+
+.bck:
+    vmovdqa [rsp], xmm0
+    mov [rsp + 16], r10
+    mov [rsp + 24], P0
+    mov [rsp + 32], P1
+    mov P2, 2
+    call aes_ghash_s2
+    vmovdqa xmm3, [rel brute_target]
+    vmovdqa xmm0, [rsp]
+    mov r10, [rsp + 16]
+    mov P0, [rsp + 24]
+    mov P1, [rsp + 32]
+
+    ; too lazy to check rax
+    vpcmpeqb xmm1, xmm1, xmm1
+    vpsrldq xmm1, xmm1, 8  ; >>8q, -1 on lq
+    vmovdqa xmm2, [P1]
+    vpcmpeqd xmm2, xmm2, xmm3
+    vpmovmskb eax, xmm2
+    test ax, ax
+    js .found
+
+    ; should we carry?
+    vpcmpeqq xmm2, xmm0, xmm1
+    ; move potential carry to hq
+    vpslldq xmm2, xmm2, 8
+    ; x-(-1) == x + 1
+    vpsubq xmm0, xmm0, xmm1
+    ; eat neg carry
+    vpsubq xmm0, xmm0, xmm2
+    vmovdqa [P1], xmm0
+    test r10, 0xffffff
+    jz .r
+.asdf:
+    add r10, 1
+    jmp .bck
+
+.r:
+extern report_bruteprogress
+    vmovdqa [rsp], xmm0
+    mov [rsp + 16], r10
+    mov [rsp + 24], P0
+    mov [rsp + 32], P1
+    mov P2, 2
+    call report_bruteprogress
+    vmovdqa xmm0, [rsp]
+    mov r10, [rsp + 16]
+    mov P0, [rsp + 24]
+    mov P1, [rsp + 32]
+    jmp .asdf
+
+.found:
+    vmovdqa [P1], xmm0
+    add rsp, 40
+    ret
+%endif
 
 ; Baseline GHASH
 ; P0 *subkey R:16B align 16
@@ -260,12 +552,12 @@ aes_ghash:
     jz .ret
     WIN_SAVEX 8, xmm6
 
-    movdqa xmm6, [rel affine_mat]
-    movdqa xmm1, [P0]
+    vmovdqa xmm6, [rel affine_mat]
+    vmovdqa xmm1, [P0]
     mov P3, 0x87
-    xorps xmm0, xmm0
-    movq xmm5, P3
-    gf2p8affineqb xmm1, xmm6, 0
+    vxorps xmm0, xmm0, xmm0
+    vmovq xmm5, P3
+    vgf2p8affineqb xmm1, xmm1, xmm6, 0
 
     ; we may use:
     ; xmm0..xmm6 incl
@@ -273,10 +565,10 @@ aes_ghash:
     mov P3, P1
 
 .loophead:
-    movdqa xmm2, [P1]
-    gf2p8affineqb xmm2, xmm6, 0
+    vmovdqa xmm2, [P1]
+    vgf2p8affineqb xmm2, xmm2, xmm6, 0
         add P1, 0x10
-    pxor xmm2, xmm0  ; add last round result
+    vpxor xmm2, xmm2, xmm0  ; add last round result
 
     ; perform xmm0 = blockproduct(xmm1, xmm2)
 
@@ -285,17 +577,17 @@ aes_ghash:
     ; for some reason we have both lqhq and hqlq
     vpclmullqhqdq xmm3, xmm1, xmm2  ; lsh 1q
         vpclmulhqlqdq xmm4, xmm1, xmm2  ; lsh 1q
-            pclmulhqhqdq xmm2, xmm1  ; TBR
-        pxor xmm3, xmm4  ; combine two lsh 1q
+            vpclmulhqhqdq xmm2, xmm2, xmm1  ; TBR
+        vpxor xmm3, xmm3, xmm4  ; combine two lsh 1q
 
     ; "repel" qwords (i can't think of a better word)
     ; so clone and move two xmms in opposite direction, each by 1q
     ; put 3's lower q into the higher q of 4
     ; shift the higher q in 3 down to the lower q
         vpslldq xmm4, xmm3, 8  ; lsh 0
-            psrldq xmm3, 8  ; lsh 2
-        pxor xmm0, xmm4  ; combine like terms
-            pxor xmm2, xmm3  ; let TBR eat the dropped high q
+            vpsrldq xmm3, xmm3, 8  ; lsh 2
+        vpxor xmm0, xmm0, xmm4  ; combine like terms
+            vpxor xmm2, xmm2, xmm3  ; let TBR eat the dropped high q
 
     ; now we have:
     ; xmm0 = lower half
@@ -304,22 +596,22 @@ aes_ghash:
     ; xmm5 = red const
 
     vpclmullqlqdq xmm3, xmm2, xmm5  ; reduce accumulated higher half (lqlq lsh 0)
-        pclmulhqlqdq xmm2, xmm5  ; 71 bits lsh 1q! one more reduction required
+        vpclmulhqlqdq xmm2, xmm2, xmm5  ; 71 bits lsh 1q! one more reduction required
             vpslldq xmm4, xmm2, 8  ; deal with the lsh of the lower q
-                pxor xmm3, xmm4  ; eat it
-        pclmulhqlqdq xmm2, xmm5  ; 64b * 8b = 71b, double reduce
+                vpxor xmm3, xmm3, xmm4  ; eat it
+        vpclmulhqlqdq xmm2, xmm5  ; 64b * 8b = 71b, double reduce
         ; just a 7bx8b, xmm5 should be 14b
                 ;pxor xmm3, xmm2  ; then eat double reduced too
-                pxor xmm2, xmm3
+                vpxor xmm2, xmm2, xmm3
 
     inc rax
     dec P2
-                pxor xmm0, xmm2
+                vpxor xmm0, xmm0, xmm2
     test P2, P2
     jnz .loophead
 
-    gf2p8affineqb xmm0, xmm6, 0
-    movdqa [P3], xmm0
+    vgf2p8affineqb xmm0, xmm6, 0
+    vmovdqa [P3], xmm0
     WIN_LOADX 8, xmm6
 .ret:
     ret
@@ -337,23 +629,23 @@ aes_ghash:
 ; P-core: 47.552ns
 ; E-core: 21.263ns
 aes256_keyexpansion_aesni:
-                movdqa xmm0, [P1 + 0x10]
-            movdqa xmm1, [P1]
-                movdqa [P0 + 0x10], xmm0
-            movdqa [P0], xmm1
+                vmovdqa xmm0, [P1 + 0x10]
+            vmovdqa xmm1, [P1]
+                vmovdqa [P0 + 0x10], xmm0
+            vmovdqa [P0], xmm1
 %define OFFSET 0x20
 %define RCON 1
 %rep 7
     vpslldq xmm2, xmm1, 4
         vpslldq xmm3, xmm1, 8
             vpslldq xmm4, xmm1, 0xc
-    pxor xmm2, xmm1
-        pxor xmm3, xmm4
-        pxor xmm2, xmm3
-                    aeskeygenassist xmm1, xmm0, RCON
-                    pshufd xmm1, xmm1, 0b11111111  ; X3 rotsubxor
-                    pxor xmm1, xmm2
-                        movdqa [P0 + OFFSET], xmm1
+    vpxor xmm2, xmm2, xmm1
+        vpxor xmm3, xmm3, xmm4
+        vpxor xmm2, xmm2, xmm3
+                    vaeskeygenassist xmm1, xmm0, RCON
+                    vpshufd xmm1, xmm1, 0b11111111  ; X3 rotsubxor
+                    vpxor xmm1, xmm1, xmm2
+                        vmovdqa [P0 + OFFSET], xmm1
 
     %assign OFFSET OFFSET + 0x10
     %assign RCON RCON << 1
@@ -364,13 +656,13 @@ aes256_keyexpansion_aesni:
     vpslldq xmm2, xmm0, 4
         vpslldq xmm3, xmm0, 8
             vpslldq xmm4, xmm0, 0xc
-    pxor xmm2, xmm0
-        pxor xmm3, xmm4
-        pxor xmm2, xmm3
-                    aeskeygenassist xmm0, xmm1, 0  ; X3 sub
-                    pshufd xmm0, xmm0, 0b10101010
-                    pxor xmm0, xmm2
-                    movdqa [P0 + OFFSET], xmm0
+    vpxor xmm2, xmm2, xmm0
+        vpxor xmm3, xmm3, xmm4
+        vpxor xmm2, xmm2, xmm3
+                    vaeskeygenassist xmm0, xmm1, 0  ; X3 sub
+                    vpshufd xmm0, xmm0, 0b10101010
+                    vpxor xmm0, xmm0, xmm2
+                    vmovdqa [P0 + OFFSET], xmm0
 
     %assign OFFSET OFFSET + 0x10
     %if OFFSET >= 0xf0
@@ -391,26 +683,26 @@ aes256_keyexpansion_aesni:
 ; no shadow space/redzone
 ; stack alignment: 16 precall
 aes256_keyexpansion_aesni_32:
-                movdqa xmm0, [P1 + 0x10]
-            movdqa xmm1, [P1]
-                movdqa [P0 + 0x20], xmm0
-                movdqa [P0 + 0x30], xmm0
-            movdqa [P0], xmm1
-            movdqa [P0 + 0x10], xmm1
+                vmovdqa xmm0, [P1 + 0x10]
+            vmovdqa xmm1, [P1]
+                vmovdqa [P0 + 0x20], xmm0
+                vmovdqa [P0 + 0x30], xmm0
+            vmovdqa [P0], xmm1
+            vmovdqa [P0 + 0x10], xmm1
 %define OFFSET 0x40
 %define RCON 1
 %rep 7
     vpslldq xmm2, xmm1, 4
         vpslldq xmm3, xmm1, 8
             vpslldq xmm4, xmm1, 0xc
-    pxor xmm2, xmm1
-        pxor xmm3, xmm4
-        pxor xmm2, xmm3
-                    aeskeygenassist xmm1, xmm0, RCON
-                    pshufd xmm1, xmm1, 0b11111111  ; X3 rotsubxor
-                    pxor xmm1, xmm2
-                        movdqa [P0 + OFFSET], xmm1
-                        movdqa [P0 + OFFSET + 0x10], xmm1
+    vpxor xmm2, xmm2, xmm1
+        vpxor xmm3, xmm3, xmm4
+        vpxor xmm2, xmm2, xmm3
+                    vaeskeygenassist xmm1, xmm0, RCON
+                    vpshufd xmm1, xmm1, 0b11111111  ; X3 rotsubxor
+                    vpxor xmm1, xmm1, xmm2
+                        vmovdqa [P0 + OFFSET], xmm1
+                        vmovdqa [P0 + OFFSET + 0x10], xmm1
 
     %assign OFFSET OFFSET + 0x20
     %assign RCON RCON << 1
@@ -421,14 +713,14 @@ aes256_keyexpansion_aesni_32:
     vpslldq xmm2, xmm0, 4
         vpslldq xmm3, xmm0, 8
             vpslldq xmm4, xmm0, 0xc
-    pxor xmm2, xmm0
-        pxor xmm3, xmm4
-        pxor xmm2, xmm3
-                    aeskeygenassist xmm0, xmm1, 0  ; X3 sub
-                    pshufd xmm0, xmm0, 0b10101010
-                    pxor xmm0, xmm2
-                    movdqa [P0 + OFFSET], xmm0
-                    movdqa [P0 + OFFSET + 0x10], xmm0
+    vpxor xmm2, xmm2, xmm0
+        vpxor xmm3, xmm3, xmm4
+        vpxor xmm2, xmm2, xmm3
+                    vaeskeygenassist xmm0, xmm1, 0  ; X3 sub
+                    vpshufd xmm0, xmm0, 0b10101010
+                    vpxor xmm0, xmm0, xmm2
+                    vmovdqa [P0 + OFFSET], xmm0
+                    vmovdqa [P0 + OFFSET + 0x10], xmm0
 
     %assign OFFSET OFFSET + 0x20
     %if OFFSET >= 0x1e0
@@ -450,8 +742,8 @@ aes256_keyexpansion_aesni_32:
 ; no shadow space/redzone
 ; stack alignment: 16 precall
 aes256_cipher_aesni:
-    movdqa xmm0, [P0]
-    pxor xmm0, [P1]
+    vmovdqa xmm0, [P0]
+    vpxor xmm0, xmm0, [P1]
 %define OFFSET 0x10
 %rep 13
     vaesenc xmm0, [P1 + OFFSET]
@@ -459,7 +751,7 @@ aes256_cipher_aesni:
 %endrep
     vaesenclast xmm0, [P1 + OFFSET]
 %undef OFFSET
-    movdqa [P0], xmm0
+    vmovdqa [P0], xmm0
     ret
 
 ; P0 *exk R:480B align 16
@@ -481,16 +773,16 @@ aes256_ctr_vy:
     ; "expand" IV for vecorised AES
 
     ; calculate carry. this is simple because we are adding one
-            pcmpeqw xmm2, xmm2
+            vpcmpeqw xmm2, xmm2, xmm2
             vpcmpeqq xmm2, xmm2, xmm0
-    pshufb xmm0, xmm5
+    vpshufb xmm0, xmm0, xmm5
         mov eax, 1
         mov r10, 2
-            pslldq xmm2, 8
-        movd xmm1, eax
-        paddq xmm1, xmm0
+            vpslldq xmm2, xmm2, 8
+        vmovd xmm1, eax
+        vpaddq xmm1, xmm1, xmm0
         ; subtract mask = add carry
-        psubq xmm1, xmm2
+        vpsubq xmm1, xmm1, xmm2
         vinserti128 ymm0, ymm0, xmm1, 1
         vmovdqa [P1], ymm0
         vpshufb ymm0, ymm0, ymm5
@@ -510,7 +802,7 @@ aes256_ctr_vy:
     vxorps ymm1, [P2]
     vmovaps [P2], ymm1
     ; inc IV
-        movq xmm1, r10
+        vmovq xmm1, r10
         vinserti128 ymm1, ymm1, xmm1, 1
     vmovdqa ymm0, [P1]
     vpaddq ymm0, ymm1
@@ -577,12 +869,12 @@ aes256_ctr_vy128:
             vpcmpeqw ymm1, ymm1, ymm1  ; -1
             vpsrldq ymm1, ymm1, 8
             vpsllq ymm5, ymm1, 1  ; -2
-    pshufb xmm0, xmm10
+    vpshufb xmm0, xmm0, xmm10
             vpcmpeqq xmm2, xmm0, xmm1
-            pslldq xmm2, 8
+            vpslldq xmm2, xmm2, 8
         vpsubq xmm1, xmm0, xmm1
         ; subtract mask = add carry
-        psubq xmm1, xmm2
+        vpsubq xmm1, xmm1, xmm2
         ; inserts are limited to pre-loop
         vinserti128 ymm6, ymm0, xmm1, 1
         vpshufb ymm1, ymm6, ymm10
@@ -692,12 +984,14 @@ aes256_ctr_vy128:
     WIN_LOADX 0x18, xmm7
     ret
 
-section .data
-align 16
+section .rodata
+align 32
+beshufb:
+    db 2 dup (0xf, 0xe, 0xd, 0xc, 0xb, 0xa, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+c2x1:  ; c200....01
+    db 2 dup (1, 14 dup(0), 0xc2)
 affine_mat:
     db 2 dup (1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80)
-beshufb:
-    db 0xf, 0xe, 0xd, 0xc, 0xb, 0xa, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0
 ; rev-hi, two transformations in a single instruction
 ; gf2p8affineqb has a high latency, so we want to do EVERYTHING in parallel
 ;    0 1 2 3 4 5 6 7

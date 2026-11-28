@@ -1,10 +1,6 @@
 BITS 64
 section .text
 
-extern aes256_keyexpansion_aesni
-extern aes256_ctr_vy128
-extern aes_ghash
-extern aes_ghash_s2
 extern bench_priu64
 extern bench_end
 global bench_setup
@@ -16,6 +12,8 @@ global bench_cleanup
 %define B_CTR64K 2
 %define B_GHASH64K 3
 %define B_GHASH64KS2 4
+%define B_GHASHS2KRNL 5
+%define B_GHASHRFVY64K 6
 
 bench_setup:
 ; we rely on the fragile fact that these registers are loop invariant
@@ -36,31 +34,111 @@ bench_setup:
     lea rdi, [rel s]
 %elif BENCH_MODE == B_GHASH64KS2
     lea rdi, [rel s]
+%elif BENCH_MODE == B_GHASHS2KRNL
+%elif BENCH_MODE == B_GHASHRFVY64K
+    lea rsi, [rel y64kzeros]
 %else
-    %error "we need something to bench. look at the B_ constants"
+    %error "need something to bench. look at the B_ constants"
 %endif
     ret
 
 bench_loop:
+%ifndef BENCH_UNROLL
+%define BENCH_UNROLL 1
+%endif
+
+%rep BENCH_UNROLL
 %if BENCH_MODE == B_GHASH7
+extern aes_ghash
     mov rdx, 7
     lea rsi, [rel s]
     call aes_ghash
 %elif BENCH_MODE == B_EXK256
+extern aes256_keyexpansion_aesni
     call aes256_keyexpansion_aesni
 %elif BENCH_MODE == B_CTR64K
+extern aes256_ctr_vy128
     lea rdx, [rel y64kzeros]
     mov rcx, 512
     call aes256_ctr_vy128
 %elif BENCH_MODE == B_GHASH64K
+extern aes_ghash
     mov rdx, 4096
     lea rsi, [rel y64kzeros]
     call aes_ghash
 %elif BENCH_MODE == B_GHASH64KS2
+extern aes_ghash_s2
     mov rdx, 4096
     lea rsi, [rel y64kzeros]
     call aes_ghash_s2
+%elif BENCH_MODE == B_GHASHS2KRNL
+    ; P-core: 5.26ns, 16.36 TSC ticks
+    vgf2p8affineqb ymm0, ymm0, ymm6, 0
+    vpxor ymm0, ymm0, ymm2
+    ; v?pclmulqdq p5 3/1
+    ; v?pxor src1 != src2: p015 1/0.33
+    ; v?pxor src1 == src2: p015 0/0.17
+    ; v?p(?:s[lr]ld?q|shufd): p15 1/0.5
+    ; vperm2i128: p5 3/1
+    ;   0               1
+    ; P 0123456789abcdef0123456789abcdef
+    ; 5  ---
+    vpclmulhqlqdq ymm2, ymm0, ymm1
+    ; 5   ---
+    vpclmullqhqdq ymm3, ymm0, ymm1
+    ; 5    ---
+    vpclmulhqhqdq ymm4, ymm0, ymm1
+    ; 5     ---
+    vpclmullqlqdq ymm0, ymm0, ymm1
+    ; 0      -
+    vpxor ymm2, ymm2, ymm3
+    ; 5       -
+    vpslldq ymm3, ymm2, 8
+    ; 1       -
+    vpsrldq ymm2, ymm2, 8
+    ; 5        -
+    vpxor ymm0, ymm0, ymm3
+    ; 1        -
+    vpxor ymm4, ymm4, ymm2
+    ; 5         ---
+    vperm2i128 ymm2, ymm4, ymm4, 0x01
+    ; 5          ---
+    vperm2i128 ymm3, ymm0, ymm0, 0x01
+    ; 5            -
+    vpxor ymm4, ymm4, ymm2
+    ; at this point: we have one whole xword to be reduced
+    ; hq*lq = 71b lsh 1q needs to be double reduced
+    ; 5             ---
+    vpclmulhqlqdq xmm2, xmm4, xmm7
+    ; 0             -
+    vpxor ymm0, ymm0, ymm3
+    ; 5              ---
+    vpclmullqlqdq xmm4, xmm4, xmm7  ; ll lsh 0 ready to merge
+    ; 5                ---
+    vpclmulhqlqdq xmm3, xmm2, xmm7  ; lsh 0
+    ; 1                -
+    vpslldq xmm2, xmm2, 8  ; lsh 0
+    ; 5                 -
+    vpxor xmm2, xmm2, xmm0
+    ; 5                  -
+    vpxor xmm2, xmm2, xmm4
+
+    ; 6b                  -
+    add rax, 2
+    ; 0                   -
+    add rsi, 0x20
+    ; 5                   -
+    sub rdx, 2
+    ; 1                   -
+    vpxor xmm2, xmm2, xmm3
+
+%elif BENCH_MODE == B_GHASHRFVY64K
+extern aes_ghash_rf_vy_s2
+    mov rdx, 4096
+    lea rdi, [rel s]
+    call aes_ghash_rf_vy_s2
 %endif
+%endrep
     dec r14
     test r14, r14
     jnz bench_loop
